@@ -6,7 +6,11 @@ use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(not(sifive_u))]
 const UART_BASE: usize = 0x1000_0000;
+#[cfg(sifive_u)]
+const UART_BASE: usize = 0x1001_0000;
+#[cfg(not(sifive_u))]
 const FINISHER_ADDR: usize = 0x0010_0000;
 const EXPECTED_HARTS: u32 = 4;
 
@@ -74,10 +78,19 @@ _bss_done:
 "#
 );
 
+#[cfg(not(sifive_u))]
 fn putc(b: u8) {
     unsafe {
         while (read_volatile((UART_BASE + 5) as *const u8) & (1 << 5)) == 0 {}
         write_volatile(UART_BASE as *mut u8, b);
+    }
+}
+
+#[cfg(sifive_u)]
+fn putc(b: u8) {
+    unsafe {
+        while (read_volatile(UART_BASE as *const u32) & (1 << 31)) != 0 {}
+        write_volatile(UART_BASE as *mut u32, u32::from(b));
     }
 }
 
@@ -124,6 +137,7 @@ pub extern "C" fn payload_main(a0: usize, a1: usize, a2: usize) {
             put_hex(a2);
             puts("\r\n");
         }
+        #[cfg(not(sifive_u))]
         unsafe {
             write_volatile(FINISHER_ADDR as *mut u32, 0x5555);
         }

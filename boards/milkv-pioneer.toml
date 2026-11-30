@@ -1,0 +1,19 @@
+target_base = 0x0000_0000
+reloader_base = 0x0180_0000
+max_sbi_size = 0x0180_0000
+stack_size = 0x10000
+
+uart_kind = "ns16550"
+uart_base = 0x70_4000_0000
+uart_reg_shift = 2
+uart_reg_io_width = 4
+
+timer_kind = "rdtime"
+timebase_hz = 50_000_000
+
+cache_flush = "thead"
+cache_line_size = 64
+
+expected_harts = 64
+hart_wait_ms = 500
+countdown_secs = 3

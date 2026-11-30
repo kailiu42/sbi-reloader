@@ -1,5 +1,5 @@
-[build]
-target = "riscv64imac-unknown-none-elf"
+[alias]
+xtask = "run --package xtask --"
 
 [target.riscv64imac-unknown-none-elf]
 rustflags = [

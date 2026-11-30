@@ -1,20 +1,27 @@
 #![no_std]
 #![no_main]
 
+mod cache;
 mod config;
 mod protocol;
+mod timer;
 mod uart;
 
 use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use config::{COUNTDOWN_SECS, EXPECTED_HARTS, MAX_SBI_SIZE, TARGET_BASE, TIMEBASE_HZ};
+use config::{
+    BOARD_NAME, CACHE_FLUSH_ASM, CACHE_LINE_SIZE, COUNTDOWN_SECS, EXPECTED_HARTS, HART_WAIT_MS,
+    MAX_SBI_SIZE, RELOADER_BASE, TARGET_BASE, TIMEBASE_HZ,
+};
 
 global_asm!(
     include_str!("entry.S"),
-    HIGH_BASE = const config::HIGH_BASE,
-    TARGET_BASE = const config::TARGET_BASE,
+    RELOADER_BASE = const RELOADER_BASE,
+    TARGET_BASE = const TARGET_BASE,
+    CACHE_FLUSH_ASM = const CACHE_FLUSH_ASM,
+    CACHE_LINE_SIZE = const CACHE_LINE_SIZE,
 );
 
 #[unsafe(no_mangle)]
@@ -25,45 +32,15 @@ pub static GO_TARGET: AtomicU32 = AtomicU32::new(0);
 
 static FALLBACK_SBI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fallback_sbi.bin"));
 
-fn flush_dcache_range(start: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let mvendorid: usize;
-    unsafe {
-        asm!("csrr {}, mvendorid", out(reg) mvendorid, options(nomem, nostack));
-    }
-    if mvendorid == 0x5b7 {
-        let mut addr = start & !63usize;
-        let end = start.saturating_add(len);
-        while addr < end {
-            unsafe {
-                asm!(
-                    ".word 0x0275000b", // th.dcache.civa a0
-                    in("a0") addr,
-                    options(nostack),
-                );
-            }
-            addr = addr.saturating_add(64);
-        }
-        unsafe {
-            asm!(".word 0x01b0000b", options(nostack)); // th.sync.is
-        }
-    }
-    unsafe {
-        asm!("fence rw, rw", options(nostack));
-    }
-}
-
 fn wait_for_harts() -> u32 {
-    let start = uart::rdtime();
-    let timeout = TIMEBASE_HZ / 2;
+    let start = timer::now();
+    let timeout = timer::ms_to_ticks(HART_WAIT_MS);
     loop {
         let arrived = ARRIVED_HIGH.load(Ordering::Acquire);
         if arrived >= EXPECTED_HARTS {
             return arrived;
         }
-        if uart::rdtime().wrapping_sub(start) >= timeout {
+        if timer::now().wrapping_sub(start) >= timeout {
             return ARRIVED_HIGH.load(Ordering::Acquire);
         }
         core::hint::spin_loop();
@@ -72,9 +49,12 @@ fn wait_for_harts() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main(hart_id: usize, dtb: usize, dyn_info: usize) {
+    uart::init();
     let arrived = wait_for_harts();
 
-    uart::puts("\r\n[SBI-RELOADER] hart=");
+    uart::puts("\r\n[SBI-RELOADER] board=");
+    uart::puts(BOARD_NAME);
+    uart::puts(" hart=");
     uart::put_dec(hart_id as u64);
     uart::puts(" arrived=");
     uart::put_dec(u64::from(arrived));
@@ -93,10 +73,10 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize, dyn_info: usize) {
         uart::put_dec(FALLBACK_SBI.len() as u64);
         uart::puts(" bytes)...\r\n");
 
-        let start = uart::rdtime();
+        let start = timer::now();
         let timeout = COUNTDOWN_SECS * TIMEBASE_HZ;
         let mut upload_requested = false;
-        while uart::rdtime().wrapping_sub(start) < timeout {
+        while timer::now().wrapping_sub(start) < timeout {
             if let Some(b) = uart::try_get_byte()
                 && (b == b'R' || b == b'r')
             {
@@ -137,8 +117,8 @@ pub extern "C" fn rust_main(hart_id: usize, dtb: usize, dyn_info: usize) {
         }
     };
 
-    flush_dcache_range(TARGET_BASE, boot_len);
-    uart::flush_tx(TIMEBASE_HZ / 20);
+    cache::flush_dcache_range(TARGET_BASE, boot_len);
+    uart::flush_tx(timer::ms_to_ticks(50));
     GO_TARGET.store(1, Ordering::Release);
 }
 

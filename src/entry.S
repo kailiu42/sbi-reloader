@@ -11,9 +11,9 @@ _start:
     mv      s1, a1
     mv      s2, a2
 
-    // Compute relocation delta s3 = HIGH_BASE - runtime(_start).
+    // Compute relocation delta s3 = RELOADER_BASE - runtime(_start).
     lla     t0, _start
-    li      t1, {HIGH_BASE}
+    li      t1, {RELOADER_BASE}
     sub     s3, t1, t0
 
     // Elect one bootstrap hart atomically in low memory.
@@ -22,11 +22,24 @@ _start:
     amoswap.w.aq t1, t1, 0(t0)
     bnez    t1, _wait_reloc
 
-    // Winner: relocate image from runtime(_start)..runtime(__image_end) to HIGH_BASE.
+    // Winner: relocate image from runtime(_start)..runtime(__image_end) to RELOADER_BASE.
     beqz    s3, 2f
     lla     t0, _start
     lla     t2, __image_end
-    li      t1, {HIGH_BASE}
+    li      t1, {RELOADER_BASE}
+    bltu    t1, t0, 1f
+
+    // dst > src: copy backward to safely handle overlapping ranges.
+    sub     t4, t2, t0
+    add     t1, t1, t4
+11:
+    bgeu    t0, t2, 2f
+    addi    t2, t2, -8
+    addi    t1, t1, -8
+    ld      t3, 0(t2)
+    sd      t3, 0(t1)
+    j       11b
+
 1:
     bgeu    t0, t2, 2f
     ld      t3, 0(t0)
@@ -36,7 +49,7 @@ _start:
     j       1b
 
 2:
-    // Zero BSS at HIGH_BASE before releasing secondary harts.
+    // Zero BSS at RELOADER_BASE before releasing secondary harts.
     lla     t0, __bss_start
     add     t0, t0, s3
     lla     t1, __bss_end
@@ -48,27 +61,44 @@ _start:
     j       3b
 
 4:
-    // Flush T-Head D-cache over [HIGH_BASE .. HIGH_BASE + bss_end) when mvendorid == 0x5b7.
+    .if {CACHE_FLUSH_ASM} == 1
+    // Flush T-Head D-cache over [RELOADER_BASE .. RELOADER_BASE + bss_end) when mvendorid == 0x5b7.
     csrr    t0, mvendorid
     li      t1, 0x5b7
     bne     t0, t1, 6f
-    li      a0, {HIGH_BASE}
-    andi    a0, a0, -64
+    li      a0, {RELOADER_BASE}
+    li      t2, -({CACHE_LINE_SIZE})
+    and     a0, a0, t2
     lla     t1, __bss_end
     add     t1, t1, s3
+    li      t3, {CACHE_LINE_SIZE}
 5:
     bgeu    a0, t1, 10f
     .word   0x0275000b          // th.dcache.civa a0
-    addi    a0, a0, 64
+    add     a0, a0, t3
     j       5b
 10:
     .word   0x01b0000b          // th.sync.is
+    .elseif {CACHE_FLUSH_ASM} == 2
+    // Flush D-cache using RISC-V Zicbom cbo.clean over [RELOADER_BASE .. RELOADER_BASE + bss_end).
+    li      a0, {RELOADER_BASE}
+    li      t2, -({CACHE_LINE_SIZE})
+    and     a0, a0, t2
+    lla     t1, __bss_end
+    add     t1, t1, s3
+    li      t3, {CACHE_LINE_SIZE}
+5:
+    bgeu    a0, t1, 6f
+    .word   0x0015200f          // cbo.clean (a0)
+    add     a0, a0, t3
+    j       5b
+    .endif
 
 6:
     fence   rw, rw
     fence.i
 
-    // Publish relocation completion in low memory, then jump to HIGH_BASE.
+    // Publish relocation completion in low memory, then jump to RELOADER_BASE.
     lla     t0, _reloc_done
     li      t1, 1
     amoswap.w.rl zero, t1, 0(t0)

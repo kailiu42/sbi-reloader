@@ -58,6 +58,182 @@ fn cmd_boards(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    i
+}
+
+fn parse_hex4(bytes: &[u8]) -> Result<u16, String> {
+    let mut val = 0u16;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err(format!("invalid hex digit '{}' in \\u escape", b as char)),
+        };
+        val = (val << 4) | u16::from(digit);
+    }
+    Ok(val)
+}
+
+fn parse_json_string(s: &str, start: usize) -> Result<(String, usize), String> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err("expected JSON string".to_string());
+    }
+    let mut i = start + 1;
+    let mut chunk_start = i;
+    let mut out = String::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push_str(&s[chunk_start..i]);
+                return Ok((out, i + 1));
+            }
+            b'\\' => {
+                out.push_str(&s[chunk_start..i]);
+                i += 1;
+                let esc = *bytes
+                    .get(i)
+                    .ok_or_else(|| "unterminated escape in JSON string".to_string())?;
+                match esc {
+                    b'"' | b'\\' | b'/' => {
+                        out.push(esc as char);
+                        i += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        i += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 1;
+                    }
+                    b'u' => {
+                        let hex = bytes
+                            .get(i + 1..i + 5)
+                            .ok_or_else(|| "truncated \\u escape in JSON string".to_string())?;
+                        let code = parse_hex4(hex)?;
+                        i += 5;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(i..i + 2) != Some(b"\\u") {
+                                return Err(
+                                    "missing low surrogate after high surrogate in JSON string"
+                                        .to_string(),
+                                );
+                            }
+                            let low_hex = bytes.get(i + 2..i + 6).ok_or_else(|| {
+                                "truncated low surrogate escape in JSON string".to_string()
+                            })?;
+                            let low = parse_hex4(low_hex)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate in JSON string".to_string());
+                            }
+                            i += 6;
+                            let cp = 0x10000
+                                + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                            char::from_u32(cp).ok_or_else(|| {
+                                "invalid Unicode scalar in JSON string".to_string()
+                            })?
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate in JSON string".to_string());
+                        } else {
+                            char::from_u32(u32::from(code)).ok_or_else(|| {
+                                "invalid Unicode scalar in JSON string".to_string()
+                            })?
+                        };
+                        out.push(ch);
+                    }
+                    _ => return Err(format!("unsupported JSON escape '\\{}'", esc as char)),
+                }
+                chunk_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+
+    Err("unterminated JSON string".to_string())
+}
+
+fn extract_top_level_json_string(json: &str, key: &str) -> Result<String, String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced JSON delimiter".to_string())?;
+                i += 1;
+            }
+            b'"' => {
+                let (s, next_i) = parse_json_string(json, i)?;
+                i = next_i;
+                if depth == 1 {
+                    let colon = skip_ascii_ws(bytes, i);
+                    if bytes.get(colon) == Some(&b':') {
+                        i = skip_ascii_ws(bytes, colon + 1);
+                        if s == key {
+                            let (val, _) = parse_json_string(json, i).map_err(|err| {
+                                format!("invalid value for JSON key '{key}': {err}")
+                            })?;
+                            return Ok(val);
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    Err(format!("missing top-level JSON key '{key}'"))
+}
+
+fn resolve_target_dir(root: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("cargo")
+        .current_dir(root)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .map_err(|err| format!("failed to run cargo metadata: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "cargo metadata failed with {}: {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|err| format!("cargo metadata output is not valid UTF-8: {err}"))?;
+    let target_dir = extract_top_level_json_string(&stdout, "target_directory")?;
+    if target_dir.is_empty() {
+        return Err("cargo metadata returned an empty target_directory".to_string());
+    }
+    Ok(PathBuf::from(target_dir))
+}
+
 fn run_objcopy(elf: &Path, bin: &Path) -> Result<(), String> {
     for tool in ["llvm-objcopy", "rust-objcopy"] {
         match Command::new(tool)
@@ -197,16 +373,10 @@ fn cmd_build(root: &Path, cwd: &Path, raw_args: Vec<String>) -> Result<(), Strin
         return Err(format!("cargo build failed with {status}"));
     }
 
+    let target_dir = resolve_target_dir(root)?;
     let profile = if release { "release" } else { "debug" };
-    let elf = root
-        .join("target")
-        .join(TARGET)
-        .join(profile)
-        .join("sbi-reloader");
-    let out_bin = out.unwrap_or_else(|| {
-        root.join("target")
-            .join(format!("sbi-reloader-{label}.bin"))
-    });
+    let elf = target_dir.join(TARGET).join(profile).join("sbi-reloader");
+    let out_bin = out.unwrap_or_else(|| target_dir.join(format!("sbi-reloader-{label}.bin")));
     if let Some(parent) = out_bin.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -296,5 +466,35 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_top_level_json_string;
+
+    #[test]
+    fn extracts_top_level_target_directory_ignoring_nested_keys() {
+        let json = r#"{
+            "packages": [{"metadata": {"target_directory": "/wrong/nested", "text": "a{b\"c"}}],
+            "target_directory": "/tmp/custom-target",
+            "version": 1
+        }"#;
+        let dir = extract_top_level_json_string(json, "target_directory").unwrap();
+        assert_eq!(dir, "/tmp/custom-target");
+    }
+
+    #[test]
+    fn handles_escaped_and_unicode_paths() {
+        let json = r#"{"target_directory": "C:\\work\\中文\\\"quoted\"\\dir\/\u0041\uD83D\uDE00"}"#;
+        let dir = extract_top_level_json_string(json, "target_directory").unwrap();
+        assert_eq!(dir, "C:\\work\\中文\\\"quoted\"\\dir/A😀");
+    }
+
+    #[test]
+    fn rejects_missing_top_level_key() {
+        let json = r#"{"nested": {"target_directory": "/tmp/nested"}, "version": 1}"#;
+        let err = extract_top_level_json_string(json, "target_directory").unwrap_err();
+        assert!(err.contains("missing top-level JSON key 'target_directory'"));
     }
 }

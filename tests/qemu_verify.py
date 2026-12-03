@@ -1,17 +1,35 @@
 #!/usr/bin/env python3
 """Multi-board QEMU and disassembly verification for sbi-reloader."""
 
+import json
 import os
 import pathlib
 import select
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET = "riscv64imac-unknown-none-elf"
-TARGET_DIR = ROOT / "target" / TARGET / "release"
-WORK = ROOT / "target" / "test_artifacts"
+
+
+def resolve_target_dir(env: dict[str, str] | None = None) -> pathlib.Path:
+    cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return pathlib.Path(json.loads(res.stdout)["target_directory"])
+
+
+BASE_TARGET_DIR = resolve_target_dir()
+TARGET_DIR = BASE_TARGET_DIR / TARGET / "release"
+WORK = BASE_TARGET_DIR / "test_artifacts"
 
 
 def run(cmd, env=None, check=True, capture=False, timeout=None):
@@ -59,6 +77,7 @@ def build_reloader(
     config: pathlib.Path | None = None,
     fallback: pathlib.Path | None = None,
     out: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> pathlib.Path:
     cmd = ["cargo", "xtask", "build"]
     if board is not None:
@@ -69,8 +88,11 @@ def build_reloader(
         cmd.extend(["--fallback", str(fallback)])
     if out is not None:
         cmd.extend(["--out", str(out)])
-    run(cmd)
-    assert out is not None and out.is_file(), f"missing built binary {out}"
+    run(cmd, env=env)
+    if out is None:
+        label = board or (config.stem if config is not None and config.stem else "custom")
+        out = resolve_target_dir(env=env) / f"sbi-reloader-{label}.bin"
+    assert out.is_file(), f"missing built binary {out}"
     return out
 
 
@@ -306,6 +328,65 @@ def main() -> int:
     assert "0275000b" in objdump_out or "th.dcache.civa" in objdump_out, "missing th.dcache.civa"
     assert "01b0000b" in objdump_out or "th.sync.is" in objdump_out, "missing th.sync.is"
     print("milkv-pioneer _start=0x01800000 and T-Head cache instructions verified.")
+
+    # Path 5: CARGO_TARGET_DIR override must not read stale ELF from default target/
+    print("\n=== PATH 5: CARGO_TARGET_DIR Override Verification ===")
+    base_default_bin = BASE_TARGET_DIR / "sbi-reloader-milkv-pioneer.bin"
+    had_base_default = base_default_bin.exists()
+    with tempfile.TemporaryDirectory(prefix="sbi_reloader_target_") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        custom_target = tmp_dir / "custom_target"
+        fb_file = tmp_dir / "fallback.bin"
+        fb_bytes = b"CARGO_TARGET_DIR_REGRESSION_MARKER".ljust(16 * 1024, b"\x5A")
+        fb_file.write_bytes(fb_bytes)
+
+        abs_env = os.environ.copy()
+        abs_env.pop("CARGO_BUILD_TARGET_DIR", None)
+        abs_env["CARGO_TARGET_DIR"] = str(custom_target)
+
+        custom_out = tmp_dir / "custom_out.bin"
+        build_reloader(
+            board="milkv-pioneer",
+            fallback=fb_file,
+            out=custom_out,
+            env=abs_env,
+        )
+        custom_bytes = custom_out.read_bytes()
+        assert len(custom_bytes) >= len(fb_bytes), (
+            f"expected fallback image >= {len(fb_bytes)} bytes, got {len(custom_bytes)}"
+        )
+        assert fb_bytes in custom_bytes, "custom_out does not contain fallback payload from CARGO_TARGET_DIR"
+
+        custom_elf = custom_target / TARGET / "release" / "sbi-reloader"
+        assert custom_elf.is_file(), f"missing custom ELF at {custom_elf}"
+        custom_nm = run(["llvm-nm", "-n", str(custom_elf)], capture=True).stdout
+        assert any("0000000001800000 " in l and l.endswith(" _start") for l in custom_nm.splitlines()), custom_nm
+        assert any("0000000001800000 " in l and l.endswith(" __image_start") for l in custom_nm.splitlines()), custom_nm
+
+        default_bin = build_reloader(
+            board="milkv-pioneer",
+            fallback=fb_file,
+            out=None,
+            env=abs_env,
+        )
+        assert default_bin == custom_target / "sbi-reloader-milkv-pioneer.bin", default_bin
+        assert default_bin.read_bytes() == custom_bytes
+        if not had_base_default:
+            assert not base_default_bin.exists(), f"unexpectedly wrote default bin into {base_default_bin}"
+
+        rel_env = os.environ.copy()
+        rel_env.pop("CARGO_BUILD_TARGET_DIR", None)
+        rel_env["CARGO_TARGET_DIR"] = os.path.relpath(custom_target, ROOT)
+        rel_out = tmp_dir / "rel_out.bin"
+        rel_bin = build_reloader(
+            board="milkv-pioneer",
+            fallback=fb_file,
+            out=rel_out,
+            env=rel_env,
+        )
+        assert rel_bin.read_bytes() == custom_bytes
+
+    print("CARGO_TARGET_DIR override (absolute, default --out, relative) verified.")
 
     # Negative check: building sbi-reloader without SBI_BOARD or SBI_BOARD_CONFIG must fail
     print("\n=== NEGATIVE CHECK: Missing Board Config Fails ===")
